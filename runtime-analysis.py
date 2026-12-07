@@ -1,17 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 Runtime Analysis for Flux-Ent and all baselines.
-
-Two benchmarks:
-  (A) Real networks with per-network optimal parameters
-  (B) Synthetic ER and BA networks with fixed parameters (R=3)
-
-Produces three figures:
-  fig_runtime_real.png — Bar chart on six real networks
-  fig_runtime_er.png   — Runtime vs |V| on ER graphs
-  fig_runtime_ba.png   — Runtime vs |V| on BA graphs
-
-Author: Aman Ullah
 """
 
 import os, time, math
@@ -25,17 +14,20 @@ OUT_DIR = "runtime_results"
 os.makedirs(OUT_DIR, exist_ok=True)
 
 DATA_DIR = "data"
-SEED = 42
+SEED = 2026
 
+# UPDATED: Exact optimal parameters from the paper
 BEST_PARAMS = {
-    "karate":                dict(R=5, decay="inv_sq",  gamma1=2.0, gamma2=1.0),
-    "ca-netscience":         dict(R=3, decay="exp_0.5", gamma1=2.0, gamma2=2.0),
-    "ca-GrQ":                dict(R=2, decay="inv_sq",  gamma1=2.0, gamma2=2.0),
-    "Air traffic control":   dict(R=2, decay="inv_sq",  gamma1=2.0, gamma2=2.0),
-    "moreno_blogs":          dict(R=3, decay="exp_0.5", gamma1=2.0, gamma2=2.0),
-    "FB-politician_edges":   dict(R=5, decay="exp_0.5", gamma1=2.0, gamma2=2.0),
+    "karate":                dict(R=3, charge_type="ks",  weight_type="ks",  decay="inv_sq",  gamma1=2.0, gamma2=1.0),
+    "ca-netscience":         dict(R=3, charge_type="deg", weight_type="deg", decay="exp_0.5", gamma1=2.0, gamma2=1.0),
+    "ca-GrQ":                dict(R=2, charge_type="deg", weight_type="ks",  decay="inv_sq",  gamma1=0.1, gamma2=0.1),
+    "Air traffic control":   dict(R=2, charge_type="ks",  weight_type="deg", decay="inv_sq",  gamma1=2.0, gamma2=1.0),
+    "moreno_blogs":          dict(R=5, charge_type="ks",  weight_type="ks",  decay="exp_1.0", gamma1=2.0, gamma2=1.0),
+    "FB-politician_edges":   dict(R=2, charge_type="deg", weight_type="ks",  decay="inv_sq",  gamma1=0.1, gamma2=0.5),
 }
-DEFAULT_PARAMS = dict(R=3, decay="inv_sq", gamma1=2.0, gamma2=2.0)
+
+# UPDATED: Default parameters for synthetic networks
+DEFAULT_PARAMS = dict(R=3, charge_type="ks", weight_type="ks", decay="inv_sq", gamma1=2.0, gamma2=2.0)
 
 NETWORK_NAME_MAP = {
     "karate": "Karate", "ca-netscience": "Ca-netscience",
@@ -57,9 +49,10 @@ def minmax_norm(d):
     return {k: (x - mn) / (mx - mn) for k, x in d.items()}
 
 
-def flux_ent(G, R=3, decay='inv_sq', gamma1=2.0, gamma2=2.0):
+def flux_ent(G, R=3, charge_type='ks', weight_type='ks', decay='inv_sq', gamma1=2.0, gamma2=2.0):
     deg = dict(G.degree())
     ks  = nx.core_number(G)
+    
     if decay == 'inv_sq':
         f = lambda r: 1.0 / (r * r)
     elif decay.startswith('exp_'):
@@ -70,9 +63,18 @@ def flux_ent(G, R=3, decay='inv_sq', gamma1=2.0, gamma2=2.0):
 
     flux_raw = {}
     for i in G.nodes():
-        dist = nx.single_source_shortest_path_length(G, i, cutoff=R)
-        flux_raw[i] = sum(ks[j] * f(r) for j, r in dist.items()
-                          if j != i and r > 0)
+        if R is None:
+            dist = nx.single_source_shortest_path_length(G, i)
+        else:
+            dist = nx.single_source_shortest_path_length(G, i, cutoff=R)
+            
+        s = 0.0
+        for j, r in dist.items():
+            if j == i or r <= 0:
+                continue
+            q = ks[j] if charge_type == 'ks' else deg[j]
+            s += q * f(r)
+        flux_raw[i] = s
     flux_norm = minmax_norm(flux_raw)
 
     even = {}
@@ -80,11 +82,13 @@ def flux_ent(G, R=3, decay='inv_sq', gamma1=2.0, gamma2=2.0):
         di = deg[i]
         if di < 2:
             even[i] = 0.0; continue
-        ws = [ks[j] for j in G.neighbors(i)]
-        tot = sum(ws)
+            
+        weights = [float(ks[j] if weight_type == 'ks' else deg[j]) for j in G.neighbors(i)]
+        tot = sum(weights)
         if tot <= 1e-15:
             even[i] = 0.0; continue
-        H = -sum((w/tot) * math.log(w/tot) for w in ws if w > 0)
+            
+        H = -sum((w/tot) * math.log(w/tot) for w in weights if w > 0)
         even[i] = H / math.log(di)
 
     base = {v: flux_norm[v] * even[v] for v in G.nodes()}
@@ -99,9 +103,10 @@ def flux_ent(G, R=3, decay='inv_sq', gamma1=2.0, gamma2=2.0):
 def degree_centrality(G):      return dict(G.degree())
 
 def betweenness_centrality(G):
+    # Using approximate betweenness for scalability on large networks
     n = G.number_of_nodes()
     k = min(200, n)
-    return nx.betweenness_centrality(G, normalized=True, k=k)
+    return nx.betweenness_centrality(G, normalized=True, k=k, seed=SEED)
 
 def kshell_centrality(G):      return nx.core_number(G)
 
@@ -115,14 +120,24 @@ def oved_rank_simplified(G):
     return {v: deg[v]*ks[v]*tri[v]*clo[v] for v in G.nodes()}
 
 def eigenvector_centrality(G):
-    try:    return nx.eigenvector_centrality_numpy(G)
-    except: return nx.eigenvector_centrality(G, max_iter=1000)
+    # Updated to deterministic power iteration
+    try:
+        ec = nx.eigenvector_centrality(G, max_iter=10000, tol=1e-9)
+        return {v: float(ec[v]) for v in G.nodes()}
+    except nx.PowerIterationFailedConvergence:
+        import scipy.sparse.linalg as spla
+        nl = sorted(G.nodes())
+        A  = nx.adjacency_matrix(G, nodelist=nl).astype(float)
+        n  = A.shape[0]
+        v0 = np.ones(n) / np.sqrt(n)
+        _, vecs = spla.eigs(A, k=1, which='LM', v0=v0)
+        vec = np.abs(np.real(vecs[:, 0]))
+        vec /= (vec.max() if vec.max() > 0 else 1.0)
+        return {nl[i]: float(vec[i]) for i in range(n)}
 
 def closeness_centrality(G):   return nx.closeness_centrality(G)
 
-def compute_SLCMF_simplified(G, l=2, alpha=0.6,
-                             delta_st=0.35, delta_so=0.2, delta_se=0.45,
-                             top_k=5):
+def compute_SLCMF_simplified(G, l=2, alpha=0.6, delta_st=0.35, delta_so=0.2, delta_se=0.45, top_k=5):
     """Memory-efficient SLCMF."""
     nodes = list(G.nodes()); n = len(nodes)
     deg = dict(G.degree()); ks = nx.core_number(G); clust = nx.clustering(G)
@@ -141,8 +156,7 @@ def compute_SLCMF_simplified(G, l=2, alpha=0.6,
         sub = list(dist.keys()); sg = G.subgraph(sub).copy()
 
         def asp(g):
-            if g.number_of_nodes() < 2:
-                return 1.0
+            if g.number_of_nodes() < 2: return 1.0
             sp = dict(nx.all_pairs_shortest_path_length(g))
             tot, cnt = 0, 0
             for u in g.nodes():
@@ -178,8 +192,7 @@ def compute_SLCMF_simplified(G, l=2, alpha=0.6,
     GR = (1.0 / np.mean(list(deg.values()))) * (I_sp + A)
     W_rowsum = np.asarray(W.sum(axis=1)).flatten()
     GR_rowsum = np.asarray(GR.sum(axis=1)).flatten()
-    sem = {nodes[i]: float((alpha*W_rowsum + (1-alpha)*GR_rowsum)[i])
-           for i in range(n)}
+    sem = {nodes[i]: float((alpha*W_rowsum + (1-alpha)*GR_rowsum)[i]) for i in range(n)}
 
     sn = minmax_norm(struct); on = minmax_norm(social); sm = minmax_norm(sem)
     return {v: delta_st*sn[v] + delta_so*on[v] + delta_se*sm[v] for v in nodes}
